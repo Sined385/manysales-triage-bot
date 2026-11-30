@@ -1684,4 +1684,18 @@ describe('Change on a release that is not a draft', () => {
     finish(ok('нова'));
     await pending;
   });
+
+  it.each([
+    ['published', 'p'],
+    ['cancelled', 'x'],
+  ] as const)('%s: a reply at the cap is answered as closed, not as out of changes', async (_state, action) => {
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    await replyTo(h, 'перша');
+    await press(h, action);
+    const drafts = h.draft.mock.calls.length;
+    await replyTo(h, 'ще одна', APPROVER.id, 901);
+    expect(h.tg.sendMessage).toHaveBeenLastCalledWith(TEAM, TEXT.closed, { reply_to: 901 });
+    expect(h.draft).toHaveBeenCalledTimes(drafts);
+  });
 });
