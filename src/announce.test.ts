@@ -1509,7 +1509,7 @@ describe('a stale press whose button strip fails', () => {
 
 describe('post-check, round 3', () => {
   it.each([
-    ['MANY', 'Many 5-star reviews this week.'],
+    ['ABC', 'Abc 5-star reviews this week.'],
     ['APP', 'Нова версія App 2.0 вже доступна.'],
     ['SHOP', 'Shop 24/7 тепер відкритий.'],
   ])('key %s: an ordinary word before a number passes', (projectKey, text) => {
@@ -1517,12 +1517,171 @@ describe('post-check, round 3', () => {
   });
 
   it('the capitalised key with a space is still a ticket key; the dash form is case-insensitive', () => {
-    expect(checkPost('Тікет MANY 12', { ...CHECK, projectKey: 'MANY' })).toEqual(['ключ тікета MANY 12']);
-    expect(checkPost('see many-12', { ...CHECK, projectKey: 'MANY' })).toEqual(['ключ тікета many-12']);
+    expect(checkPost('Тікет SHOP 12', { ...CHECK, projectKey: 'SHOP' })).toEqual(['ключ тікета SHOP 12']);
+    expect(checkPost('see shop-12', { ...CHECK, projectKey: 'SHOP' })).toEqual(['ключ тікета shop-12']);
   });
 
   it.each([
     ['see PR #12', ['номер PR #12']],
     ['на стейджингу', ['службове слово «стейдж*»']],
   ])('%j is reported once', (text, findings) => expect(checkPost(text, CHECK)).toEqual(findings));
+});
+
+// --- QA round 3 ---
+
+describe('post-check, round 4', () => {
+  it.each([
+    ['[#12]', ['номер PR #12']],
+    ['«#12»', ['номер PR #12']],
+    ['fixes:#12', ['номер PR #12']],
+    ['see,#12', ['номер PR #12']],
+    ['PR №512', ['номер PR #512']],
+    ['Задача №12', ['номер №12']],
+    ['Задача № 12', ['номер №12']],
+    ['№1 у рейтингу', ['номер №1']],
+    ['ABC\u201112 готово', ['ключ тікета ABC\u201112']],
+    ['ABC\u201312 готово', ['ключ тікета ABC\u201312']],
+    ['abc\u201112 готово', ['ключ тікета abc\u201112']],
+    ['XYZ\u20139 today', ['ключ тікета XYZ\u20139']],
+  ])('rejects %j', (text, findings) => expect(checkPost(text, CHECK)).toEqual(findings));
+
+  it.each([
+    'Символ &#12; у тексті.',
+    'Тег color#12 у назві.',
+    'Номер телефону: 044 123 45 67.',
+    'Знижка 20% до 31 грудня.',
+  ])('passes %j', (text) => expect(checkPost(text, CHECK)).toEqual([]));
+
+  it('an allowed term matches whatever dash it is written with', () => {
+    const allow = { ...CHECK, allow: ['GPT-5'] };
+    expect(checkPost('GPT\u20115 і GPT\u20135 у чаті', allow)).toEqual([]);
+    expect(checkPost('GPT\u20116 у чаті', allow)).toEqual(['ключ тікета GPT\u20116']);
+  });
+});
+
+describe('a flagged draft at the revision cap', () => {
+  it('a flagged last revision is not a dead end: Change and a reply repair it, then Publish works', async () => {
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    // The revision and its automatic retry both leak a PR number.
+    h.draft.mockResolvedValueOnce(ok('See #512')).mockResolvedValueOnce(ok('See #512'));
+    await replyTo(h, 'додай деталі');
+    let r = h.store.release(1)!;
+    expect(r.revisions).toBe(1);
+    expect(r.flagged).toEqual(['номер PR #512']);
+    await press(h, 'p');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q1', { text: TEXT.notPublishable, show_alert: true });
+
+    await press(h, 'e', APPROVER, 'q2');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q2', { text: TEXT.editHint(1) });
+    h.draft.mockResolvedValueOnce(ok('Без номерів.'));
+    await replyTo(h, 'прибери номер', APPROVER.id, 777);
+    r = h.store.release(1)!;
+    expect(r.revisions).toBe(2);
+    expect(r.flagged).toEqual([]);
+    await press(h, 'p', APPROVER, 'q3');
+    expect(h.channelSends()).toEqual([['@acme_news', 'Без номерів.']]);
+  });
+
+  it('a clean draft at the cap is still capped', async () => {
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    await replyTo(h, 'перша');
+    expect(h.store.release(1)!.revisions).toBe(1);
+    await replyTo(h, 'друга', APPROVER.id, 777);
+    expect(h.draft).toHaveBeenCalledTimes(2);
+    expect(h.tg.sendMessage).toHaveBeenLastCalledWith(TEAM, TEXT.revisionsExhausted, { reply_to: 777 });
+  });
+
+  it('a flagged first draft with no revisions left still takes a reply', async () => {
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    const r = h.store.release(1)!;
+    h.store.saveDraft(1, { chatId: TEAM, messageId: r.draftMessageId!, text: 'ABC-1', note: '', flagged: ['ключ тікета ABC-1'], revisions: 3 });
+    await press(h, 'e');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q1', { text: TEXT.editHint(1) });
+    await replyTo(h, 'прибери ключ');
+    expect(h.draft).toHaveBeenCalledTimes(2);
+    expect(h.store.release(1)!.flagged).toEqual([]);
+    expect(h.store.release(1)!.revisions).toBe(4);
+  });
+});
+
+describe('a crash while repairing an unsure edit', () => {
+  it('keeps one unsure flag, not two', async () => {
+    const h = harness();
+    await drafted(h);
+    h.tg.editMessageText.mockRejectedValueOnce(new HttpError('Network request failed', new Error('timeout')));
+    h.draft.mockResolvedValueOnce(ok('друга версія'));
+    await replyTo(h, 'перша');
+    expect(h.store.release(1)!.flagged).toEqual([TEXT.editUnknown]);
+    h.tg.editMessageText.mockImplementationOnce(() => new Promise(() => undefined));
+    h.draft.mockResolvedValueOnce(ok('третя версія'));
+    void replyTo(h, 'друга', APPROVER.id, 501);
+    await vi.waitFor(() => expect(h.draft).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(h.store.release(1)!.state).toBe('revising'));
+    await vi.waitFor(() => expect(h.store.release(1)!.flagged).toEqual([TEXT.editUnknown]));
+    h.fresh().startup();
+    const r = h.store.release(1)!;
+    expect(r.state).toBe('drafted');
+    expect(r.flagged).toEqual([TEXT.editUnknown]);
+    expect(r.draftText).toBe('друга версія');
+  });
+});
+
+describe('a revision that leaves nothing to announce', () => {
+  it('is not counted against the cap', async () => {
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    h.draft.mockResolvedValueOnce({ nothing_to_announce: true, post: '', team_note: '' });
+    await replyTo(h, 'прибери все');
+    expect(h.store.release(1)!.revisions).toBe(0);
+    expect(h.events('announce_revised')).toEqual([{ releaseId: 1, revisions: 0, flagged: 0 }]);
+    h.draft.mockResolvedValueOnce(ok('Інший текст.'));
+    await replyTo(h, 'тоді коротко', APPROVER.id, 777);
+    expect(h.store.release(1)!.revisions).toBe(1);
+    expect(h.store.release(1)!.draftText).toBe('Інший текст.');
+  });
+});
+
+describe('Change on a release that is not a draft', () => {
+  it.each([
+    ['published', 'p'],
+    ['cancelled', 'x'],
+  ] as const)('%s: answered as closed, nothing edited', async (_state, action) => {
+    // At the cap too: a closed release says it is closed, not that the changes ran out.
+    const h = harness({ maxRevisions: 1 });
+    await drafted(h);
+    await replyTo(h, 'перша');
+    await press(h, action);
+    const edits = h.tg.editMessageText.mock.calls.length;
+    await press(h, 'e', APPROVER, 'q2');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q2', { text: TEXT.closed, show_alert: true });
+    expect(h.tg.editMessageText).toHaveBeenCalledTimes(edits);
+  });
+
+  it('a closed release below the cap is still closed', async () => {
+    const h = harness();
+    await drafted(h);
+    await press(h, 'x');
+    await press(h, 'e', APPROVER, 'q2');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q2', { text: TEXT.closed, show_alert: true });
+    expect(h.store.release(1)!.state).toBe('cancelled');
+  });
+
+  it('revising: told to wait, nothing edited', async () => {
+    const h = harness();
+    await drafted(h);
+    let finish: (a: Announcement) => void = () => undefined;
+    h.draft.mockImplementationOnce(() => new Promise<Announcement>((res) => (finish = res)));
+    const pending = replyTo(h, 'зміни');
+    await vi.waitFor(() => expect(h.draft).toHaveBeenCalledTimes(2));
+    const edits = h.tg.editMessageText.mock.calls.length;
+    await press(h, 'e', APPROVER, 'q2');
+    expect(h.tg.answerCallbackQuery).toHaveBeenLastCalledWith('q2', { text: TEXT.wait, show_alert: true });
+    expect(h.tg.editMessageText).toHaveBeenCalledTimes(edits);
+    expect(h.store.release(1)!.state).toBe('revising');
+    finish(ok('нова'));
+    await pending;
+  });
 });

@@ -231,17 +231,23 @@ export function checkPost(text: string, opts: CheckOptions): string[] {
   if (text.trim() === '') add('порожній пост');
   if (text.length > MAX_POST_CHARS) add(`задовгий текст (${String(text.length)} > ${String(MAX_POST_CHARS)})`);
 
+  // A key is written with any dash: «ABC-12», «ABC‑12» (non-breaking), «ABC–12» (en dash).
   const key = escapeRegExp(opts.projectKey);
-  for (const m of text.matchAll(new RegExp(`\\b${key}-\\d+\\b`, 'gi'))) add(`ключ тікета ${m[0]}`);
-  // «ABC 12» only as written in capitals: «Many 5-star reviews» is a sentence, not MANY-5.
+  for (const m of text.matchAll(new RegExp(`\\b${key}\\p{Pd}\\d+\\b`, 'giu'))) add(`ключ тікета ${m[0]}`);
+  // «ABC 12» only as written in capitals: «Shop 24/7» is a sentence, not SHOP-24.
   for (const m of text.matchAll(new RegExp(`\\b${key}\\s+\\d+\\b`, 'g'))) add(`ключ тікета ${m[0]}`);
-  const allowed = new Set((opts.allow ?? []).map((a) => a.trim().toLowerCase()).filter((a) => a !== ''));
-  for (const m of text.matchAll(/\b[A-Z][A-Z0-9]{1,9}-\d{1,6}\b/g)) {
-    if (!allowed.has(m[0].toLowerCase())) add(`ключ тікета ${m[0]}`);
+  const dashes = (t: string): string => t.replace(/\p{Pd}/gu, '-').toLowerCase();
+  const allowed = new Set((opts.allow ?? []).map((a) => dashes(a.trim())).filter((a) => a !== ''));
+  for (const m of text.matchAll(/\b[A-Z][A-Z0-9]{1,9}\p{Pd}\d{1,6}\b/gu)) {
+    if (!allowed.has(dashes(m[0]))) add(`ключ тікета ${m[0]}`);
   }
-  // Every PR-number form is reported as «#N», so «PR #12» is one finding, not two.
-  for (const m of text.matchAll(/(?:^|[\s(])#(\d+)\b|\bPR\s*#?(\d+)\b|\bpull\/(\d+)\b/gi)) {
-    add(`номер PR #${m[1] ?? m[2] ?? m[3]!}`);
+  // Every PR-number form is reported as «#N», so «PR #12» and «PR №12» are one finding, not two.
+  // «#12» after anything but a letter, digit, «_» or «&» (an HTML entity such as «&#12;»):
+  // «[#12]», ««#12»», «fixes:#12». A bare «№12» is a number from the tracker or the repo —
+  // a release post has no use for one, so «№1 у рейтингу» is reworded too.
+  for (const m of text.matchAll(/(?<![\p{L}\p{N}_&])#(\d+)|\bPR\s*[#№]?\s*(\d+)\b|\bpull\/(\d+)\b|№\s*(\d+)/giu)) {
+    if (m[4] === undefined) add(`номер PR #${m[1] ?? m[2] ?? m[3]!}`);
+    else add(`номер №${m[4]}`);
   }
 
   const branches = ['stg', 'staging', 'dev', 'prod'];
@@ -781,11 +787,21 @@ export class Announcer {
     return this.answer(queryId, r.id);
   }
 
+  /**
+   * Revisions an approver may still ask for. The cap limits rewrites of a
+   * publishable draft only: a flagged draft — one the post-check rejected or
+   * whose last edit is unsure — can't be published, so it always has one
+   * more, or the release would be stranded with only Cancel. The daily limit
+   * still bounds the Claude calls.
+   */
+  private revisionsLeft(r: Release): number {
+    const left = this.s.maxRevisions - r.revisions;
+    return r.flagged.length > 0 ? Math.max(1, left) : left;
+  }
+
   private async startEdit(queryId: string, r: Release): Promise<void> {
-    // A draft whose last edit is unsure can always be revised: it can't be published otherwise.
-    const unsure = r.flagged.includes(TEXT.editUnknown);
-    const left = unsure ? Math.max(1, this.s.maxRevisions - r.revisions) : this.s.maxRevisions - r.revisions;
     if (r.state !== 'drafted' && r.state !== 'editing') return this.answer(queryId, r.id, this.busy(r.state), true);
+    const left = this.revisionsLeft(r);
     if (left <= 0) return this.answer(queryId, r.id, TEXT.revisionsExhausted, true);
     if (r.state === 'drafted') {
       if (!this.deps.store.setState(r.id, ['drafted'], 'editing')) {
@@ -818,8 +834,7 @@ export class Announcer {
         (err: unknown) => log('announce_team_send_failed', { releaseId: r.id, error: errorName(err) }),
       );
     if (r.state !== 'drafted' && r.state !== 'editing') return say(this.busy(r.state));
-    // Past the cap only to repair an unsure edit, or the release could never be published.
-    if (r.revisions >= this.s.maxRevisions && !r.flagged.includes(TEXT.editUnknown)) return say(TEXT.revisionsExhausted);
+    if (this.revisionsLeft(r) <= 0) return say(TEXT.revisionsExhausted);
     if (!store.setState(r.id, ['drafted', 'editing'], 'revising')) return say(TEXT.wait);
     if (!this.takeRun()) {
       store.setState(r.id, ['revising'], 'drafted');
@@ -839,9 +854,9 @@ export class Announcer {
       const save = (text: string, note: string, flagged: string[], counted = revisions): void =>
         store.saveDraft(r.id, { chatId, messageId: r.draftMessageId!, text, note, flagged, revisions: counted });
       if (result.nothing_to_announce || result.post === '') {
-        save(r.draftText, r.teamNote, r.flagged);
+        // The draft is unchanged, so this revision is not counted: the cap is for rewrites the team sees.
         store.setState(r.id, ['revising'], 'drafted');
-        log('announce_revised', { releaseId: r.id, revisions, flagged: r.flagged.length });
+        log('announce_revised', { releaseId: r.id, revisions: r.revisions, flagged: r.flagged.length });
         return say(TEXT.revisionEmpty);
       }
       const next = { id: r.id, flagged: findings, teamNote: result.team_note, draftText: result.post };
@@ -854,7 +869,7 @@ export class Announcer {
         messageId: r.draftMessageId,
         text: r.draftText,
         note: r.teamNote,
-        flagged: [...r.flagged, TEXT.editUnknown],
+        flagged: r.flagged.includes(TEXT.editUnknown) ? r.flagged : [...r.flagged, TEXT.editUnknown],
         revisions: r.revisions,
       });
       try {
