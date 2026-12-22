@@ -75,6 +75,42 @@ export function adfToText(node: unknown): string {
   return walk(node).trim();
 }
 
+/** One workflow transition as `GET /issue/{key}/transitions?expand=transitions.fields` lists it. */
+export interface Transition {
+  id: string;
+  name: string;
+  toName: string;
+  /** The target status's category key: `new`, `indeterminate` or `done`. */
+  toCategory: string;
+  /** The resolution values the transition's screen offers; [] when it has no resolution field. */
+  resolutions: { id: string; name: string }[];
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+function toTransition(t: unknown): Transition[] {
+  if (typeof t !== 'object' || t === null) return [];
+  const o = t as {
+    id?: unknown;
+    name?: unknown;
+    to?: { name?: unknown; statusCategory?: { key?: unknown } };
+    fields?: { resolution?: { allowedValues?: unknown } };
+  };
+  if (str(o.id) === '') return [];
+  const allowed = o.fields?.resolution?.allowedValues;
+  return [
+    {
+      id: str(o.id),
+      name: str(o.name),
+      toName: str(o.to?.name),
+      toCategory: str(o.to?.statusCategory?.key),
+      resolutions: Array.isArray(allowed)
+        ? allowed.flatMap((r: { id?: unknown; name?: unknown }) => (str(r.id) === '' ? [] : [{ id: str(r.id), name: str(r.name) }]))
+        : [],
+    },
+  ];
+}
+
 export interface IssueText {
   summary: string;
   description: string;
@@ -136,6 +172,48 @@ export class Jira {
       }),
     });
     if (!res.ok) throw new JiraError(res.status, `update issue failed: ${String(res.status)}`);
+  }
+
+  /** The status category of an issue's current status (`new`, `indeterminate`, `done`). */
+  async statusCategory(key: string): Promise<string> {
+    const res = await this.fetchFn(`${this.cfg.baseUrl}/rest/api/3/issue/${key}?fields=status`, {
+      headers: { Authorization: this.auth, Accept: 'application/json' },
+    });
+    if (!res.ok) throw new JiraError(res.status, `get status failed: ${String(res.status)}`);
+    const body = (await res.json()) as { fields?: { status?: { statusCategory?: { key?: unknown } } } };
+    const cat = body.fields?.status?.statusCategory?.key;
+    return typeof cat === 'string' ? cat : '';
+  }
+
+  /** The transitions the API user may make on an issue now, with their screens' resolution values. */
+  async transitions(key: string): Promise<Transition[]> {
+    const res = await this.fetchFn(`${this.cfg.baseUrl}/rest/api/3/issue/${key}/transitions?expand=transitions.fields`, {
+      headers: { Authorization: this.auth, Accept: 'application/json' },
+    });
+    if (!res.ok) throw new JiraError(res.status, `get transitions failed: ${String(res.status)}`);
+    const body = (await res.json()) as { transitions?: unknown };
+    return Array.isArray(body.transitions) ? body.transitions.flatMap(toTransition) : [];
+  }
+
+  async transition(key: string, transitionId: string, resolutionId?: string): Promise<void> {
+    const res = await this.fetchFn(`${this.cfg.baseUrl}/rest/api/3/issue/${key}/transitions`, {
+      method: 'POST',
+      headers: { Authorization: this.auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        transition: { id: transitionId },
+        ...(resolutionId === undefined ? {} : { fields: { resolution: { id: resolutionId } } }),
+      }),
+    });
+    if (!res.ok) throw new JiraError(res.status, `transition failed: ${String(res.status)}`);
+  }
+
+  async addComment(key: string, text: string): Promise<void> {
+    const res = await this.fetchFn(`${this.cfg.baseUrl}/rest/api/3/issue/${key}/comment`, {
+      method: 'POST',
+      headers: { Authorization: this.auth, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ body: toAdf(text) }),
+    });
+    if (!res.ok) throw new JiraError(res.status, `comment failed: ${String(res.status)}`);
   }
 
   /** One request for all files. */

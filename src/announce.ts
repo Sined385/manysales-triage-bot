@@ -2,6 +2,7 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { GrammyError } from 'grammy';
 import { z } from 'zod';
 import type { AnnounceSettings } from './config.js';
+import { closeAction, keysIn, type CloseAction, type Closing } from './close.js';
 import { isTrigger, ticketsOf, type FiledStore, type Triggers } from './context.js';
 import type { Pull } from './github.js';
 import type { IssueText } from './jira.js';
@@ -347,6 +348,7 @@ function draftMessage(r: Pick<Release, 'id' | 'flagged' | 'teamNote' | 'draftTex
 export type MessageRoute =
   | { kind: 'draft'; release: Release }
   | { kind: 'update'; keys: string[] }
+  | { kind: 'close'; action: CloseAction; typed: string[]; listed: string[] }
   | { kind: 'triage' }
   | { kind: 'none' };
 
@@ -360,6 +362,7 @@ export interface RouteInput {
   repliedTo: { messageId: number; fromId: number | undefined } | undefined;
   me: { id: number; username: string };
   triggers: Triggers;
+  closing: Closing;
   projectKey: string;
   /** The sender may trigger triage (ALLOWED_USER_IDS). */
   userAllowed: boolean;
@@ -378,6 +381,9 @@ export function routeMessage(i: RouteInput): MessageRoute {
   }
   if (!i.userAllowed) return { kind: 'none' };
   const keys = toBot ? ticketsOf(i.store, i.chatId, i.repliedTo!.messageId, i.projectKey) : [];
+  // A close or cancel command is never read as details for an update or as a trigger.
+  const action = closeAction(i.text, i.closing);
+  if (action !== null) return { kind: 'close', action, typed: keysIn(i.text, i.projectKey), listed: keys };
   if (keys.length > 0) return { kind: 'update', keys };
   return isTrigger(i.text, i.triggers, i.me.username) ? { kind: 'triage' } : { kind: 'none' };
 }

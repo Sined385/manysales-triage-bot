@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { Bot, type Context } from 'grammy';
-import { Announcer, draftAnnouncement, routeMessage } from './announce.js';
+import { Announcer, draftAnnouncement, routeMessage, type MessageRoute } from './announce.js';
+import { actionHint, runClose, type CloseSettings, type Closing } from './close.js';
 import { announceSettings, loadConfig } from './config.js';
 import { triggerNote, type Triggers } from './context.js';
 import { GitHub } from './github.js';
@@ -24,6 +25,17 @@ const jira = new Jira({
   sprintField: cfg.JIRA_SPRINT_FIELD,
 });
 const triggers: Triggers = { commands: cfg.TRIGGER_COMMANDS, phrases: cfg.TRIGGER_PHRASES };
+const closing: Closing = {
+  close: { commands: cfg.CLOSE_COMMANDS, phrases: cfg.CLOSE_PHRASES },
+  cancel: { commands: cfg.CANCEL_COMMANDS, phrases: cfg.CANCEL_PHRASES },
+};
+const closeSettings: CloseSettings = {
+  projectKey: cfg.JIRA_PROJECT_KEY,
+  closeTransition: cfg.JIRA_CLOSE_TRANSITION,
+  cancelTransition: cfg.JIRA_CANCEL_TRANSITION,
+  closeResolution: cfg.JIRA_CLOSE_RESOLUTION,
+  cancelResolution: cfg.JIRA_CANCEL_RESOLUTION,
+};
 const prompting: Prompting = { productContext: cfg.PRODUCT_CONTEXT, timeZone: cfg.TIME_ZONE };
 const bot = new Bot(cfg.TELEGRAM_BOT_TOKEN);
 
@@ -123,6 +135,7 @@ bot.on('message', async (ctx) => {
     repliedTo: repliedTo === undefined ? undefined : { messageId: repliedTo.message_id, fromId: repliedTo.from?.id },
     me: { id: ctx.me.id, username: ctx.me.username },
     triggers,
+    closing,
     projectKey: cfg.JIRA_PROJECT_KEY,
     userAllowed: allowedUser(msg.from?.id),
   });
@@ -131,6 +144,11 @@ bot.on('message', async (ctx) => {
     return;
   }
   if (route.kind === 'none') return;
+  if (route.kind === 'close') {
+    // No Claude call, so neither the one-run-per-chat guard nor the daily cap applies.
+    void handleClose(ctx, route);
+    return;
+  }
   const keys = route.kind === 'update' ? route.keys : [];
   if (running.has(chatId)) return;
   const day = new Date().toISOString().slice(0, 10);
@@ -214,6 +232,44 @@ async function handleRun(
     log('run_failed', { chatId, triggerId: msg.message_id, kind, error: errorName(err) });
     const text = kind === 'update' ? 'Не вийшло оновити тікет — подивіться логи бота.' : 'Не вийшло створити тікет — подивіться логи бота.';
     await ctx.reply(text, { reply_parameters: { message_id: msg.message_id } }).catch(() => undefined);
+  }
+}
+
+async function handleClose(
+  ctx: Context & { message: NonNullable<Context['message']> },
+  route: Extract<MessageRoute, { kind: 'close' }>,
+): Promise<void> {
+  const msg = ctx.message;
+  const chatId = msg.chat.id;
+  log('close_started', { chatId, triggerId: msg.message_id, action: route.action, keys: route.typed.length || route.listed.length });
+  try {
+    const result = await runClose({ store, jira, log }, closeSettings, {
+      chatId,
+      messageId: msg.message_id,
+      action: route.action,
+      typed: route.typed,
+      listed: route.listed,
+      by: authorOf(ctx),
+      hint: actionHint(closing[route.action]),
+    });
+    const sent = await ctx.reply(result.html, {
+      parse_mode: 'HTML',
+      reply_parameters: { message_id: msg.message_id },
+      link_preview_options: { is_disabled: true },
+    });
+    // Recorded like every bot answer, so the next run's transcript knows the ticket was closed.
+    store.save({
+      chatId,
+      messageId: sent.message_id,
+      userId: ctx.me.id,
+      author: `${ctx.me.first_name} (bot)`,
+      date: sent.date,
+      text: result.plain,
+      replyTo: msg.message_id,
+      imageFileId: null,
+    });
+  } catch (err) {
+    log('close_run_failed', { chatId, triggerId: msg.message_id, action: route.action, error: errorName(err) });
   }
 }
 

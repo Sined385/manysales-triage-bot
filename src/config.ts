@@ -18,6 +18,14 @@ const csv = (fallback: string) =>
     .default(fallback)
     .transform((s) => s.split(',').map((x) => x.trim()).filter((x) => x !== ''));
 
+/** Bot command names, comma-separated: Latin letters, digits and _ only (Telegram's rule), lower-cased. */
+const commands = (fallback: string) =>
+  z
+    .string()
+    .default(fallback)
+    .transform((s) => s.split(',').map((x) => x.trim().toLowerCase()).filter((x) => x !== ''))
+    .refine((cmds) => cmds.every((c) => /^[a-z0-9_]{1,32}$/.test(c)), 'must be command names');
+
 /** Words the announcement post-check rejects besides ticket keys, PR numbers, branches and repo links. */
 // Whole words, case-insensitive; a trailing `*` matches as a prefix. The Cyrillic ones
 // are the usual Ukrainian slang for the default language `uk` («на проді», «на стейджингу»).
@@ -54,16 +62,23 @@ const EnvSchema = z.object({
       }
     }, 'must be an IANA time zone'),
   // Command names that trigger a run (`/ticket`), comma-separated, Latin letters, digits and _ only.
-  TRIGGER_COMMANDS: z
-    .string()
-    .default('ticket')
-    .transform((s) => s.split(',').map((x) => x.trim().toLowerCase()).filter((x) => x !== ''))
-    .refine((cmds) => cmds.length > 0 && cmds.every((c) => /^[a-z0-9_]{1,32}$/.test(c)), 'must be command names'),
+  TRIGGER_COMMANDS: commands('ticket').refine((cmds) => cmds.length > 0, 'must be command names'),
   // Plain-text phrases that also trigger a run anywhere in a message, comma-separated. Optional.
-  TRIGGER_PHRASES: z
-    .string()
-    .default('')
-    .transform((s) => s.split(',').map((x) => x.trim()).filter((x) => x !== '')),
+  TRIGGER_PHRASES: csv(''),
+  // Close or cancel a ticket the bot filed: `/close ABC-12`, or the command alone as a reply to the
+  // bot's ticket message. Empty commands and phrases turn that action off.
+  CLOSE_COMMANDS: commands('close'),
+  CLOSE_PHRASES: csv(''),
+  CANCEL_COMMANDS: commands('cancel'),
+  CANCEL_PHRASES: csv(''),
+  // The transition each action takes: a transition id, a transition name or a target status name,
+  // comma-separated, first match wins. Unset: the first transition into a «done» status (for cancel,
+  // the same one as close).
+  JIRA_CLOSE_TRANSITION: csv(''),
+  JIRA_CANCEL_TRANSITION: csv(''),
+  // The resolution set when the transition's screen offers it (by name); empty = none is set.
+  JIRA_CLOSE_RESOLUTION: z.string().default('Done').transform((s) => s.trim()),
+  JIRA_CANCEL_RESOLUTION: z.string().default("Won't Do").transform((s) => s.trim()),
   // Only these chats are recorded and may trigger; empty = the bot does nothing.
   ALLOWED_CHAT_IDS: csvIds,
   // Only these users may trigger; empty = any member of an allowed chat.
@@ -112,6 +127,13 @@ const EnvSchema = z.object({
   ANNOUNCE_BLOCKLIST: csv(DEFAULT_BLOCKLIST),
   // Names the ticket-key check would reject but the post may use («GPT-5»), comma-separated.
   ANNOUNCE_ALLOW_TERMS: csv(''),
+}).superRefine((env, ctx) => {
+  // One command means one thing: a name in two lists would be read only as the first.
+  const seen = new Set<string>();
+  for (const name of ['TRIGGER_COMMANDS', 'CLOSE_COMMANDS', 'CANCEL_COMMANDS'] as const) {
+    if (env[name].some((c) => seen.has(c))) ctx.addIssue({ code: 'custom', path: [name], message: 'command used twice' });
+    for (const c of env[name]) seen.add(c);
+  }
 });
 
 export type Config = z.infer<typeof EnvSchema>;
