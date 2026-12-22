@@ -1,6 +1,7 @@
-import { isTrigger, type Triggers } from './context.js';
+import { isCommand, startsWithPhrase, type Triggers } from './context.js';
 import { JiraError, type Transition } from './jira.js';
 import { errorName, escapeHtml } from './run.js';
+import type { StoredMessage } from './store.js';
 
 /** Closing or cancelling, from the chat, a ticket the bot filed. */
 export type CloseAction = 'close' | 'cancel';
@@ -11,15 +12,23 @@ export interface Closing {
   cancel: Triggers;
 }
 
+const asks = (text: string, t: Triggers, botUsername: string | undefined): boolean =>
+  isCommand(text, t.commands, botUsername) || startsWithPhrase(text, t.phrases);
+
 /**
- * The action a message asks for, or null. Cancel is checked first, so a
- * cancel phrase that contains a close phrase still cancels.
+ * The action a message asks for, or null: one of its commands (`/close@x`
+ * only when x is this bot) or one of its phrases, opening the message. A
+ * mention of the bot alone asks for nothing. Cancel is checked first, so a
+ * cancel phrase that starts with a close phrase still cancels.
  */
-export function closeAction(text: string, closing: Closing): CloseAction | null {
-  if (isTrigger(text, closing.cancel)) return 'cancel';
-  if (isTrigger(text, closing.close)) return 'close';
+export function closeAction(text: string, closing: Closing, botUsername?: string): CloseAction | null {
+  if (asks(text, closing.cancel, botUsername)) return 'cancel';
+  if (asks(text, closing.close, botUsername)) return 'close';
   return null;
 }
+
+/** At most this many tickets per message; a longer list is refused before any Jira call. */
+export const MAX_CLOSE_KEYS = 10;
 
 /** The project's ticket keys a message names, upper-cased, once each, in order. */
 export function keysIn(text: string, projectKey: string): string[] {
@@ -122,6 +131,7 @@ export const CLOSE_TEXT = {
   failed: 'не вийшло — подивіться логи бота.',
   nameIt: (hint: string, example: string) =>
     `Вкажіть тікет: «${hint} ${example}», або надішліть «${hint}» у відповідь на повідомлення бота з тікетом.`,
+  tooMany: (max: number) => `Забагато тікетів в одному повідомленні — не більше ${String(max)}.`,
   several: (hint: string, keys: string[]) => `У цьому повідомленні кілька тікетів — вкажіть які: «${hint} ${keys.join(' ')}».`,
 } as const;
 
@@ -134,6 +144,10 @@ export async function runClose(deps: CloseDeps, s: CloseSettings, req: CloseRequ
   const keys = req.typed.length > 0 ? req.typed : req.listed;
   if (keys.length === 0) {
     const text = CLOSE_TEXT.nameIt(req.hint, `${s.projectKey}-123`);
+    return { html: escapeHtml(text), plain: text };
+  }
+  if (keys.length > MAX_CLOSE_KEYS) {
+    const text = CLOSE_TEXT.tooMany(MAX_CLOSE_KEYS);
     return { html: escapeHtml(text), plain: text };
   }
   if (req.typed.length === 0 && keys.length > 1) {
@@ -203,5 +217,75 @@ async function closeOne(
   } catch (err) {
     deps.log('comment_failed', { ...fields, error: errorName(err) });
     return { outcome: 'done', commentOk: false };
+  }
+}
+
+/** The route's part of a close: what the message asks and which tickets it names or replies to. */
+export interface CloseRoute {
+  action: CloseAction;
+  typed: string[];
+  listed: string[];
+}
+
+export interface HandleCloseDeps extends CloseDeps {
+  store: CloseDeps['store'] & { save(m: StoredMessage): void };
+  /** Sends the answer in the chat; resolves to the message Telegram created. */
+  reply(
+    text: string,
+    other: {
+      parse_mode: 'HTML';
+      reply_parameters: { message_id: number };
+      link_preview_options: { is_disabled: true };
+    },
+  ): Promise<{ message_id: number; date: number }>;
+}
+
+/**
+ * Runs a close, answers the asking message, and records the answer like
+ * every bot message: Telegram never delivers a bot its own messages, so the
+ * next run's transcript would otherwise not know the ticket was closed.
+ */
+export async function handleClose(
+  deps: HandleCloseDeps,
+  settings: CloseSettings,
+  closing: Closing,
+  msg: { chatId: number; messageId: number; by: string },
+  me: { id: number; first_name: string },
+  route: CloseRoute,
+): Promise<void> {
+  const { chatId, messageId } = msg;
+  deps.log('close_started', {
+    chatId,
+    triggerId: messageId,
+    action: route.action,
+    keys: route.typed.length > 0 ? route.typed.length : route.listed.length,
+  });
+  try {
+    const result = await runClose(deps, settings, {
+      chatId,
+      messageId,
+      action: route.action,
+      typed: route.typed,
+      listed: route.listed,
+      by: msg.by,
+      hint: actionHint(closing[route.action]),
+    });
+    const sent = await deps.reply(result.html, {
+      parse_mode: 'HTML',
+      reply_parameters: { message_id: messageId },
+      link_preview_options: { is_disabled: true },
+    });
+    deps.store.save({
+      chatId,
+      messageId: sent.message_id,
+      userId: me.id,
+      author: `${me.first_name} (bot)`,
+      date: sent.date,
+      text: result.plain,
+      replyTo: messageId,
+      imageFileId: null,
+    });
+  } catch (err) {
+    deps.log('close_run_failed', { chatId, triggerId: messageId, action: route.action, error: errorName(err) });
   }
 }

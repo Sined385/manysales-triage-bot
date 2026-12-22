@@ -3,7 +3,9 @@ import { routeMessage, type RouteInput } from './announce.js';
 import {
   actionHint,
   closeAction,
+  handleClose,
   keysIn,
+  MAX_CLOSE_KEYS,
   pickResolution,
   pickTransition,
   runClose,
@@ -11,6 +13,7 @@ import {
   type CloseRequest,
   type CloseSettings,
   type Closing,
+  type HandleCloseDeps,
 } from './close.js';
 import { loadConfig } from './config.js';
 import { Jira, JiraError, toAdf, type Transition } from './jira.js';
@@ -49,12 +52,22 @@ describe('which action a message asks for', () => {
     ['/close', 'close'],
     ['/close@team_bot ABC-5', 'close'],
     ['/CANCEL ABC-5', 'cancel'],
-    ['ну все, закрий тікет', 'close'],
+    ['  Закрий  тікет ABC-5', 'close'],
+    ['ну все, закрий тікет', null],
+    ['закрий тікетами', null],
     ['закрий тікет без виконання', 'cancel'],
     ['/closed', null],
     ['send /close later', null],
     ['/ticket', null],
   ])('%s → %s', (text, expected) => expect(closeAction(text, CLOSING)).toBe(expected));
+
+  it('a command addressed to another bot is not ours; a bare mention asks for nothing', () => {
+    expect(closeAction('/close@other_bot ABC-5', CLOSING, 'team_bot')).toBeNull();
+    expect(closeAction('/cancel@other_bot ABC-5', CLOSING, 'team_bot')).toBeNull();
+    expect(closeAction('/close@Team_Bot ABC-5', CLOSING, 'team_bot')).toBe('close');
+    expect(closeAction('/close ABC-5', CLOSING, 'team_bot')).toBe('close');
+    expect(closeAction('@team_bot ABC-5', CLOSING, 'team_bot')).toBeNull();
+  });
 
   it('an action with no commands and no phrases is off', () => {
     const off: Closing = { close: { commands: [], phrases: [] }, cancel: { commands: [], phrases: [] } };
@@ -107,6 +120,12 @@ describe('routing a close or cancel', () => {
       typed: ['ABC-9'],
       listed: [],
     });
+  });
+
+  it('a close addressed to another bot is not a close', () => {
+    expect(route({ text: '/close@other_bot' }).kind).toBe('update');
+    expect(route({ repliedTo: undefined, text: '/close@other_bot ABC-9' }).kind).toBe('none');
+    expect(route({ repliedTo: undefined, text: '/close@team_bot ABC-9' }).kind).toBe('close');
   });
 
   it('a user who may not trigger may not close', () => {
@@ -255,6 +274,32 @@ describe('closing from the chat', () => {
     const result = await runClose(d, SETTINGS, req());
     expect(result.html).toBe('ABC-5: не знайдено в Jira.');
     expect(d.log).toHaveBeenCalledWith('close_refused', expect.objectContaining({ key: 'ABC-5', reason: 'not_found' }));
+  });
+
+  it('any other Jira error is a failure, not «not found»', async () => {
+    const d = deps({ statusCategory: vi.fn(async () => Promise.reject(new JiraError(403, 'get status failed: 403'))) });
+    const result = await runClose(d, SETTINGS, req());
+    expect(result.plain).toBe('ABC-5: не вийшло — подивіться логи бота.');
+    expect(d.log).toHaveBeenCalledWith('close_failed', {
+      chatId: CHAT,
+      messageId: 60,
+      key: 'ABC-5',
+      action: 'close',
+      error: 'Error:403',
+    });
+    expect(d.jira.transition).not.toHaveBeenCalled();
+  });
+
+  it(`refuses more than ${String(MAX_CLOSE_KEYS)} tickets at once before calling Jira`, async () => {
+    expect(MAX_CLOSE_KEYS).toBe(10);
+    const many = Array.from({ length: 11 }, (_, i) => `ABC-${String(i + 1)}`);
+    const d = deps();
+    const result = await runClose(d, SETTINGS, req({ typed: many, listed: [] }));
+    expect(result.plain).toBe('Забагато тікетів в одному повідомленні — не більше 10.');
+    expect(d.jira.statusCategory).not.toHaveBeenCalled();
+    const ten = deps();
+    await runClose(ten, SETTINGS, req({ typed: many.slice(0, 10), listed: [] }));
+    expect(ten.log).toHaveBeenCalledWith('close_refused', expect.objectContaining({ key: 'ABC-10', reason: 'not_ours' }));
   });
 
   it('a ticket already done is left alone', async () => {
@@ -426,10 +471,106 @@ describe('close config', () => {
     expect(c.JIRA_CANCEL_RESOLUTION).toBe('');
   });
 
+  it('rejects a phrase used for two things, case and spacing aside', () => {
+    expect(() => loadConfig({ ...base, CLOSE_PHRASES: 'Закрий  тікет', CANCEL_PHRASES: 'закрий тікет' })).toThrow(
+      'invalid environment: CANCEL_PHRASES',
+    );
+    expect(() => loadConfig({ ...base, TRIGGER_PHRASES: 'в жиру', CLOSE_PHRASES: 'В жиру' })).toThrow(
+      'invalid environment: CLOSE_PHRASES',
+    );
+    expect(loadConfig({ ...base, CLOSE_PHRASES: 'закрий тікет', CANCEL_PHRASES: 'скасуй тікет' }).CANCEL_PHRASES).toEqual([
+      'скасуй тікет',
+    ]);
+  });
+
   it('rejects a bad command name and a command used for two things', () => {
     expect(() => loadConfig({ ...base, CLOSE_COMMANDS: 'закрити' })).toThrow('invalid environment: CLOSE_COMMANDS');
     expect(() => loadConfig({ ...base, CANCEL_COMMANDS: 'close' })).toThrow('invalid environment: CANCEL_COMMANDS');
     expect(() => loadConfig({ ...base, CLOSE_COMMANDS: 'ticket' })).toThrow('invalid environment: CLOSE_COMMANDS');
     expect(() => loadConfig({ ...base, TRIGGER_COMMANDS: '' })).toThrow('invalid environment: TRIGGER_COMMANDS');
+  });
+});
+
+describe('answering a close in the chat', () => {
+  const setup = (reply?: HandleCloseDeps['reply']) => {
+    const store = new Store(':memory:');
+    store.saveFiled(CHAT, 41, ['ABC-5']);
+    const save = vi.spyOn(store, 'save');
+    const d: HandleCloseDeps = {
+      store,
+      jira: {
+        statusCategory: vi.fn(async () => 'new'),
+        transitions: vi.fn(async () => [DONE]),
+        transition: vi.fn(async () => undefined),
+        addComment: vi.fn(async () => undefined),
+        issueUrl: (k: string) => `https://j/browse/${k}`,
+      },
+      log: vi.fn(),
+      reply: reply ?? vi.fn(async () => ({ message_id: 77, date: 1_700_000_000 })),
+    };
+    return { d, save };
+  };
+  const ME = { id: BOT, first_name: 'Triage' };
+  const MSG = { chatId: CHAT, messageId: 60, by: 'Денис' };
+
+  it('answers the asking message in HTML with previews off', async () => {
+    const { d } = setup();
+    await handleClose(d, SETTINGS, CLOSING, MSG, ME, { action: 'close', typed: [], listed: ['ABC-5'] });
+    expect(d.reply).toHaveBeenCalledWith('<a href="https://j/browse/ABC-5">ABC-5</a>: закрито.', {
+      parse_mode: 'HTML',
+      reply_parameters: { message_id: 60 },
+      link_preview_options: { is_disabled: true },
+    });
+  });
+
+  it('records its answer as a bot message replying to the asking one', async () => {
+    const { d, save } = setup();
+    await handleClose(d, SETTINGS, CLOSING, MSG, ME, { action: 'close', typed: [], listed: ['ABC-5'] });
+    expect(save).toHaveBeenCalledWith({
+      chatId: CHAT,
+      messageId: 77,
+      userId: 99,
+      author: 'Triage (bot)',
+      date: 1_700_000_000,
+      text: 'ABC-5: закрито.',
+      replyTo: 60,
+      imageFileId: null,
+    });
+  });
+
+  it('a failed answer is logged by error name only and nothing is recorded', async () => {
+    const { d, save } = setup(vi.fn(async () => Promise.reject(new TypeError('Денис said <секрет>'))));
+    await handleClose(d, SETTINGS, CLOSING, MSG, ME, { action: 'cancel', typed: ['ABC-5'], listed: [] });
+    expect(save).not.toHaveBeenCalled();
+    expect(d.log).toHaveBeenLastCalledWith('close_run_failed', {
+      chatId: CHAT,
+      triggerId: 60,
+      action: 'cancel',
+      error: 'TypeError',
+    });
+    const logged = JSON.stringify((d.log as ReturnType<typeof vi.fn>).mock.calls);
+    expect(logged).not.toContain('Денис');
+    expect(logged).not.toContain('секрет');
+    expect(logged).not.toContain('закрито');
+  });
+
+  it('logs the start with the typed keys counted, else the listed ones', async () => {
+    const { d } = setup();
+    await handleClose(d, SETTINGS, CLOSING, MSG, ME, { action: 'close', typed: ['ABC-5', 'ABC-6'], listed: ['ABC-5'] });
+    await handleClose(d, SETTINGS, CLOSING, MSG, ME, { action: 'cancel', typed: [], listed: ['ABC-5', 'ABC-6', 'ABC-7'] });
+    const starts = (d.log as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'close_started').map((c) => c[1]);
+    expect(starts).toEqual([
+      { chatId: CHAT, triggerId: 60, action: 'close', keys: 2 },
+      { chatId: CHAT, triggerId: 60, action: 'cancel', keys: 3 },
+    ]);
+  });
+
+  it('with only a phrase configured, the hint is the phrase', async () => {
+    const { d } = setup();
+    const phraseOnly: Closing = { ...CLOSING, close: { commands: [], phrases: ['закрий тікет'] } };
+    await handleClose(d, SETTINGS, phraseOnly, MSG, ME, { action: 'close', typed: [], listed: [] });
+    expect((d.reply as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toBe(
+      'Вкажіть тікет: «закрий тікет ABC-123», або надішліть «закрий тікет» у відповідь на повідомлення бота з тікетом.',
+    );
   });
 });

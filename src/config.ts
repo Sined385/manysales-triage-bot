@@ -134,6 +134,13 @@ const EnvSchema = z.object({
     if (env[name].some((c) => seen.has(c))) ctx.addIssue({ code: 'custom', path: [name], message: 'command used twice' });
     for (const c of env[name]) seen.add(c);
   }
+  // The same for phrases, compared as they match: case and spacing aside.
+  const said = new Set<string>();
+  for (const name of ['TRIGGER_PHRASES', 'CLOSE_PHRASES', 'CANCEL_PHRASES'] as const) {
+    const norm = env[name].map((p) => p.toLowerCase().split(/\s+/).join(' '));
+    if (norm.some((p) => said.has(p))) ctx.addIssue({ code: 'custom', path: [name], message: 'phrase used twice' });
+    for (const p of norm) said.add(p);
+  }
 });
 
 export type Config = z.infer<typeof EnvSchema>;

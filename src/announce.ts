@@ -382,7 +382,7 @@ export function routeMessage(i: RouteInput): MessageRoute {
   if (!i.userAllowed) return { kind: 'none' };
   const keys = toBot ? ticketsOf(i.store, i.chatId, i.repliedTo!.messageId, i.projectKey) : [];
   // A close or cancel command is never read as details for an update or as a trigger.
-  const action = closeAction(i.text, i.closing);
+  const action = closeAction(i.text, i.closing, i.me.username);
   if (action !== null) return { kind: 'close', action, typed: keysIn(i.text, i.projectKey), listed: keys };
   if (keys.length > 0) return { kind: 'update', keys };
   return isTrigger(i.text, i.triggers, i.me.username) ? { kind: 'triage' } : { kind: 'none' };
