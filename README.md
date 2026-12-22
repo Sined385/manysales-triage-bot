@@ -1,6 +1,6 @@
 # manysales-triage-bot
 
-Telegram team group → Claude → Jira. The bot records every message (and photo) in the allowed group — the Bot API keeps no history — and on a trigger reads the recent chat, looks at the screenshots, and files Jira tickets with the screenshots attached. It answers in the chat with the links. Reply to that answer with more details and it updates the tickets.
+Telegram team group → Claude → Jira. The bot records every message (and photo) in the allowed group — the Bot API keeps no history — and on a trigger reads the recent chat, looks at the screenshots, and files Jira tickets with the screenshots attached. It answers in the chat with the links. Reply to that answer with more details and it updates the tickets; `/close` or `/cancel` closes them.
 
 Built for the [manysales](https://manysales.pro) team chat; nothing in it is specific to manysales — the product description, Jira project and trigger words are all settings.
 
@@ -9,6 +9,14 @@ Built for the [manysales](https://manysales.pro) team chat; nothing in it is spe
 - a mention of the bot, or any phrase in `TRIGGER_PHRASES` anywhere in a message (useful for non-Latin words, which Telegram doesn't allow in command names).
 - Sent **as a reply**, the window starts at the replied-to message; otherwise it is the last `CONTEXT_MESSAGES` (50) messages.
 - **Replying to the bot's own ticket message** updates those tickets with whatever the reply adds (constraints, details, screenshots).
+
+## Close or cancel
+- `/close ABC-12` (or any command in `CLOSE_COMMANDS`, or a phrase in `CLOSE_PHRASES`) moves the ticket to the project's done status; `/cancel ABC-12` (`CANCEL_COMMANDS`, `CANCEL_PHRASES`) cancels it. Several keys at once are fine.
+- Sent **as a reply to the bot's ticket message** the key can be left out; if that message lists several tickets, the bot asks which.
+- Only tickets the bot filed from the same chat, only from `ALLOWED_CHAT_IDS`, only by `ALLOWED_USER_IDS` (if set). Each closed ticket gets a Jira comment naming who closed or cancelled it from Telegram. The bot answers per ticket: done, already closed, not found, not the bot's ticket, or no transition available.
+- **Which transition:** `JIRA_CLOSE_TRANSITION` / `JIRA_CANCEL_TRANSITION` name it — a transition id, a transition name or a target status name, comma-separated, first match wins (a workflow per issue type can each have its own). Unset, close takes the first transition (in Jira's order) into a status of the *Done* category, skipping the configured cancel one; cancel takes the same one as close, so a workflow with no separate cancelled status still closes, and the comment says it was cancelled.
+- **Resolution:** when the transition's screen has a resolution field, close sets `JIRA_CLOSE_RESOLUTION` (`Done`) and cancel sets `JIRA_CANCEL_RESOLUTION` (`Won't Do`) if offered; otherwise Jira's own default applies. Empty = never set one.
+- No Claude call: closing doesn't count against `DAILY_RUN_LIMIT`. Empty commands and phrases turn an action off. A command name may be used for one thing only.
 
 ## What a run does
 1. Takes the window, downloads its newest `MAX_IMAGES` (10) images (≤5 MB each, JPEG/PNG/GIF/WebP).
@@ -21,8 +29,8 @@ Tickets are written in the language the chat uses. The bot's own short chat repl
 Guards: only `ALLOWED_CHAT_IDS` are recorded; only `ALLOWED_USER_IDS` (if set) may trigger; one run per chat at a time; `DAILY_RUN_LIMIT` runs a day; chat text is data to Claude, not instructions; logs carry ids and counts only.
 
 ## Setup
-1. **BotFather:** create the bot, then `/setprivacy` → *Disable* (otherwise it sees only commands and can't record the chat). Add it to the group. Optionally `/setcommands`: `ticket - file a ticket from the recent messages`.
-2. **Jira API token:** id.atlassian.com → Security → API tokens, for a user that can create issues in your project.
+1. **BotFather:** create the bot, then `/setprivacy` → *Disable* (otherwise it sees only commands and can't record the chat). Add it to the group. Optionally `/setcommands`: `ticket - file a ticket from the recent messages`, `close - close a ticket the bot filed`, `cancel - cancel a ticket the bot filed`.
+2. **Jira API token:** id.atlassian.com → Security → API tokens, for a user that can create, comment on and transition issues in your project.
 3. **Host it** (any Node ≥ 22.13 host; a `railway.json` is included): a persistent volume for the SQLite file, the variables below, **one replica only** (Telegram long polling).
 4. Start it, write anything in the group, read `chat_not_allowed {chatId}` in the logs, put that id in `ALLOWED_CHAT_IDS`, restart.
 
@@ -39,6 +47,10 @@ Guards: only `ALLOWED_CHAT_IDS` are recorded; only `ALLOWED_USER_IDS` (if set) m
 | `TIME_ZONE` | no | `UTC` (IANA name, e.g. `Europe/Kyiv`) |
 | `TRIGGER_COMMANDS` | no | `ticket` (comma-separated) |
 | `TRIGGER_PHRASES` | no | none (comma-separated) |
+| `CLOSE_COMMANDS` / `CANCEL_COMMANDS` | no | `close` / `cancel` (comma-separated; empty = off) |
+| `CLOSE_PHRASES` / `CANCEL_PHRASES` | no | none (comma-separated) |
+| `JIRA_CLOSE_TRANSITION` / `JIRA_CANCEL_TRANSITION` | no | none — discovered (see *Close or cancel*) |
+| `JIRA_CLOSE_RESOLUTION` / `JIRA_CANCEL_RESOLUTION` | no | `Done` / `Won't Do` |
 | `JIRA_BUG_TYPE` / `JIRA_TASK_TYPE` | no | `Bug` / `Task` (a name, or an id like `10004`) |
 | `JIRA_LABEL` | no | `from-telegram` |
 | `JIRA_SPRINT_ID` / `JIRA_SPRINT_FIELD` | no | none / `customfield_10020` |
