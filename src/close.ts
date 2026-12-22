@@ -103,8 +103,8 @@ export function pickTransition(ts: Transition[], action: CloseAction, s: CloseSe
 
 /** The resolution to set, when the transition's screen offers the configured one. */
 export function pickResolution(t: Transition, action: CloseAction, s: CloseSettings): string | undefined {
+  // '' matches no resolution, so none is set.
   const name = (action === 'close' ? s.closeResolution : s.cancelResolution).toLowerCase();
-  if (name === '') return undefined;
   return t.resolutions.find((r) => r.name.toLowerCase() === name)?.id;
 }
 
