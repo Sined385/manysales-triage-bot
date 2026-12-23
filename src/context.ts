@@ -8,12 +8,26 @@ export interface Triggers {
 
 const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const commandPattern = (commands: string[]): RegExp =>
-  new RegExp(`^\\/(${commands.map(escapeRegExp).join('|')})(@\\w+)?(?=\\s|$)`, 'i');
+// `/cmd@name` is addressed to the bot called `name`: with our username known, only ours counts.
+const commandPattern = (commands: string[], botUsername?: string): RegExp =>
+  new RegExp(
+    `^\\/(${commands.map(escapeRegExp).join('|')})(@${botUsername === undefined ? '\\w+' : escapeRegExp(botUsername)})?(?=\\s|$)`,
+    'i',
+  );
 
 // Any run of whitespace inside a phrase matches any other («в  жиру»).
-const phrasePattern = (phrase: string): RegExp =>
-  new RegExp(phrase.split(/\s+/).map(escapeRegExp).join('\\s+'), 'iu');
+const phraseSource = (phrase: string): string => phrase.split(/\s+/).map(escapeRegExp).join('\\s+');
+const phrasePattern = (phrase: string): RegExp => new RegExp(phraseSource(phrase), 'iu');
+
+/** One of the commands opens the message (`/close`, `/close@ourbot`). */
+export function isCommand(text: string, commands: string[], botUsername?: string): boolean {
+  return commands.length > 0 && commandPattern(commands, botUsername).test(text);
+}
+
+/** One of the phrases opens the message as whole words («закрий тікет ABC-5», not «не закрий тікетами»). */
+export function startsWithPhrase(text: string, phrases: string[]): boolean {
+  return phrases.some((p) => new RegExp(`^\\s*${phraseSource(p)}(?![\\p{L}\\p{N}_])`, 'iu').test(text));
+}
 
 /**
  * The trigger: one of the commands, with or without `@botname`; a mention of
@@ -23,14 +37,14 @@ const phrasePattern = (phrase: string): RegExp =>
  * anyway.
  */
 export function isTrigger(text: string, triggers: Triggers, botUsername?: string): boolean {
-  if (triggers.commands.length > 0 && commandPattern(triggers.commands).test(text)) return true;
+  if (isCommand(text, triggers.commands, botUsername)) return true;
   if (triggers.phrases.some((p) => phrasePattern(p).test(text))) return true;
   return botUsername !== undefined && text.toLowerCase().includes(`@${botUsername.toLowerCase()}`);
 }
 
 /** What the person who triggered typed besides the command or mention («/ticket логін падає»). */
 export function triggerNote(text: string, triggers: Triggers, botUsername?: string): string {
-  let note = triggers.commands.length > 0 ? text.replace(commandPattern(triggers.commands), '') : text;
+  let note = triggers.commands.length > 0 ? text.replace(commandPattern(triggers.commands, botUsername), '') : text;
   if (botUsername !== undefined) note = note.replace(new RegExp(`@${botUsername}\\b`, 'gi'), '');
   return note.trim();
 }

@@ -68,6 +68,13 @@ describe('trigger', () => {
     expect(isTrigger('@team_triage_bot глянь', TEAM)).toBe(false);
   });
 
+  it('a command addressed to another bot is not a trigger', () => {
+    expect(isTrigger('/ticket@other_bot логін падає', TEAM, 'team_triage_bot')).toBe(false);
+    expect(isTrigger('/ticket@Team_Triage_Bot логін падає', TEAM, 'team_triage_bot')).toBe(true);
+    expect(isTrigger('/ticket логін падає', TEAM, 'team_triage_bot')).toBe(true);
+    expect(triggerNote('/ticket@team_triage_bot логін падає', TEAM, 'team_triage_bot')).toBe('логін падає');
+  });
+
   it('strips the mention from the note', () => {
     expect(triggerNote('@team_triage_bot логін падає', TEAM, 'team_triage_bot')).toBe('логін падає');
     expect(triggerNote('/tiket треба затестити', TEAM, 'team_triage_bot')).toBe('треба затестити');

@@ -152,6 +152,11 @@ export class Store {
     return rows.map((r) => r.issue_key);
   }
 
+  /** Whether a bot message in this chat lists the ticket — i.e. the bot filed it from this chat. */
+  isFiled(chatId: number, key: string): boolean {
+    return this.db.prepare('SELECT 1 FROM filed WHERE chat_id = ? AND issue_key = ? LIMIT 1').get(chatId, key) !== undefined;
+  }
+
   /** Counts one run against today's (UTC) cap; false when the cap is already reached. */
   takeRun(day: string, limit: number): boolean {
     return this.takeCounted('runs', day, limit);

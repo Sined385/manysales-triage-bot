@@ -456,6 +456,7 @@ describe('message routing', () => {
       repliedTo: { messageId: 40, fromId: BOT },
       me: { id: BOT, username: 'team_bot' },
       triggers: { commands: ['ticket'], phrases: [] },
+      closing: { close: { commands: ['close'], phrases: [] }, cancel: { commands: ['cancel'], phrases: [] } },
       projectKey: 'ABC',
       userAllowed: true,
       ...over,

@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { Bot, type Context } from 'grammy';
 import { Announcer, draftAnnouncement, routeMessage } from './announce.js';
+import { handleClose, type CloseSettings, type Closing } from './close.js';
 import { announceSettings, loadConfig } from './config.js';
 import { triggerNote, type Triggers } from './context.js';
 import { GitHub } from './github.js';
@@ -24,6 +25,17 @@ const jira = new Jira({
   sprintField: cfg.JIRA_SPRINT_FIELD,
 });
 const triggers: Triggers = { commands: cfg.TRIGGER_COMMANDS, phrases: cfg.TRIGGER_PHRASES };
+const closing: Closing = {
+  close: { commands: cfg.CLOSE_COMMANDS, phrases: cfg.CLOSE_PHRASES },
+  cancel: { commands: cfg.CANCEL_COMMANDS, phrases: cfg.CANCEL_PHRASES },
+};
+const closeSettings: CloseSettings = {
+  projectKey: cfg.JIRA_PROJECT_KEY,
+  closeTransition: cfg.JIRA_CLOSE_TRANSITION,
+  cancelTransition: cfg.JIRA_CANCEL_TRANSITION,
+  closeResolution: cfg.JIRA_CLOSE_RESOLUTION,
+  cancelResolution: cfg.JIRA_CANCEL_RESOLUTION,
+};
 const prompting: Prompting = { productContext: cfg.PRODUCT_CONTEXT, timeZone: cfg.TIME_ZONE };
 const bot = new Bot(cfg.TELEGRAM_BOT_TOKEN);
 
@@ -123,6 +135,7 @@ bot.on('message', async (ctx) => {
     repliedTo: repliedTo === undefined ? undefined : { messageId: repliedTo.message_id, fromId: repliedTo.from?.id },
     me: { id: ctx.me.id, username: ctx.me.username },
     triggers,
+    closing,
     projectKey: cfg.JIRA_PROJECT_KEY,
     userAllowed: allowedUser(msg.from?.id),
   });
@@ -131,6 +144,18 @@ bot.on('message', async (ctx) => {
     return;
   }
   if (route.kind === 'none') return;
+  if (route.kind === 'close') {
+    // No Claude call, so neither the one-run-per-chat guard nor the daily cap applies.
+    void handleClose(
+      { store, jira, log, reply: (text, other) => ctx.reply(text, other) },
+      closeSettings,
+      closing,
+      { chatId, messageId: msg.message_id, by: authorOf(ctx) },
+      ctx.me,
+      route,
+    );
+    return;
+  }
   const keys = route.kind === 'update' ? route.keys : [];
   if (running.has(chatId)) return;
   const day = new Date().toISOString().slice(0, 10);
